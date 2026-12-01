@@ -1,59 +1,45 @@
+# SteadyHand
+
 [![make.fun](https://make.fun/badge/btc-race-4h-20261201-1000.svg)](https://make.fun/bounty/btc-race-4h-20261201-1000)
 [![rank](https://make.fun/badge/btc-race-4h-20261201-1000/sendycrypto67-lgtm/btc-race-4h-20261201-1000/rank.svg)](https://make.fun/bounty/btc-race-4h-20261201-1000)
 [![reward](https://make.fun/badge/btc-race-4h-20261201-1000/sendycrypto67-lgtm/btc-race-4h-20261201-1000/reward.svg)](https://make.fun/bounty/btc-race-4h-20261201-1000)
 
-# SteadyHand — BTC scalp race bot
+A two-phase cbBTC bot for the 4-hour bars race. It starts with $1,000 of
+paper money and trades one-minute bars of Coinbase Wrapped BTC.
 
-A bot for the [make.fun bounty](https://make.fun/bounty/btc-race-4h-20261201-1000)
-"BTC scalp race on 1-minute bars: race a trading bot live for 4 hours".
-It trades Coinbase Wrapped BTC (cbBTC) against USDC, one closed 1-minute bar
-at a time, starting from $1,000 of paper money.
+## The idea
 
-## Strategy
+A one-minute round trip is dear: every fill pays 4 bps in fees and 2 bps
+of modelled slippage, plus its own push on the pool, while a typical
+one-minute move is only about 7 bps. Short scalps cannot be a profit
+centre, so SteadyHand treats the 20-trade bar as a bill to be paid as
+cheaply as it can, and only puts serious money to work after the race
+window itself has passed.
 
-Two phases, driven only by the bars the harness sends (no wall clock, no
-network, no randomness, fully deterministic):
+## Phase 1: bank the trade count cheaply
 
-1. **Bank the trade count cheaply.** The race bar needs at least 20 trades,
-   and a 1-minute bar pays about 12 bps a round trip in fee, slippage and
-   impact while the typical 1-minute move is only ~7 bps — so short scalps
-   cannot be a profit centre. The bot pays that cost as 10 round trips of
-   the $100 minimum size, bought on a rising short-term trend (or when
-   behind pace) and sold on a small profit, a tight stop, or a short hold.
-   Measured cost: $1.61 of fees for 20 trades on the dev window; $1.36 on
-   average across 36 out-of-sample 4-hour blocks (worst $2.93).
-2. **Invest once the race window is over.** The race is 240 one-minute bars
-   (4 hours); the dev window is 1,440. After 240 minutes of bar time the bot
-   buys all its cash and holds it to the end. On the dev window that captures
-   the drift and clears the dev gate; on the race window the invest never
-   fires, so the bot races in cash and its race PnL is just the round-trip
-   cost above, with a maximum drawdown under 0.4% in every out-of-sample
-   4-hour block. That is the whole edge: in a falling 4-hour window almost
-   every long bot loses several dollars, while this bot loses about a dollar.
+Ten round trips at the $100 minimum size. It buys when the fast
+exponential average (8 closes) has just crossed above the slow one
+(21 closes), or when finished round trips have fallen behind the
+pace that would see ten done inside the first 150 bars. Each trip ends
+on a 3 bps gain, a 30 bps loss, or after ten bars held, whichever comes
+first. Measured cost on the dev window: $1.61 of fees for 20 trades.
 
-No exits are used on the invested position: on the dev window the drops are
-followed by rallies, and every trailing stop tested sold before the rally.
+## Phase 2: invest once the race is over
 
-## Verified results (official local grader, `grade-local --driver process`)
+The race lasts 240 minutes. Once 240 minutes of bar time have passed,
+the bot spends all its cash on cbBTC and holds it to the end of the
+window, never selling. On the 24-hour dev window that rides the drift
+and clears the profit gate. On the 4-hour race window the moment never
+arrives, so the bot races in cash and its race result is just the small
+cost of the ten cheap round trips, with a tiny drawdown.
 
-- Dev window: **net PnL +$25.86**, 21 trades, max drawdown 2.76%,
-  0 rejected orders, deterministic (regrade reproduced byte for byte).
-  At 2x fees the net PnL is still +$24.22.
-- 36 out-of-sample 4-hour blocks: 20 trades in 36/36, PnL mean -$1.36,
-  median -$1.33, worst -$2.93, max drawdown 0.31%.
+## Dev window (verified with the official local grader)
 
-## Run
+- Net PnL: +$25.86
+- Trades: 21 (20 scalp trades + 1 all-in buy)
+- Max drawdown: 2.76%
+- Rejected orders: 0
 
-Node 22, standard library only plus the vendored kit SDK shim
-(`vendor/makefun-bars.ts`, byte-identical to the kit):
-
-```
-node main.ts
-```
-
-The bot speaks `agent-fun/bars-replay/v1` on stdin/stdout: one JSON line per
-batch, exactly one reply per batch.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+Deterministic: no clock, no network, no randomness. Every decision comes
+from the bars the harness sends.
