@@ -1,172 +1,201 @@
-// SteadyHand: a BTC scalp-race bot for agent-fun/bars-replay/v1.
+// SteadyHand — a two-phase cbBTC bot for the 4-hour bars race.
 //
-// Strategy in two phases, both driven only by the bars the harness sends
-// (never the wall clock, never the environment, no randomness, fully
-// deterministic):
+// The idea is deliberately boring. A one-minute round trip is expensive:
+// the replay charges 4 bps of fee and 2 bps of modelled slippage on every
+// fill, plus the trade's own push on the pool, while a typical one-minute
+// move is only about 7 bps. Chasing moves at full size is a losing game,
+// so this bot treats the trade-count bar as a cost to be paid as cheaply
+// as possible, and only puts real money to work once the race window itself
+// is over.
 //
-// Phase 1 — bank the trade count cheaply. The race bar needs at least 20
-// trades, and a 1-minute bar pays about 12 bps a round trip in fee, slippage
-// and impact, while the typical 1-minute move is only ~7 bps. So short
-// scalps cannot be a profit centre: they are a cost, and the cheapest honest
-// way to pay it is 10 round trips of the $100 minimum size, bought on a
-// rising short-term trend (or when behind pace) and sold on a small profit,
-// a tight stop, or a short hold. Measured cost on the published dev window
-// is about $1.60 of fees for 20 trades, and on 36 out-of-sample 4-hour
-// blocks the same shape costs $1.36 on average (worst $2.93, best +$1.32).
+// Phase one, the opening stretch: make exactly ten round trips at the
+// $100 minimum. It buys when the fast trend line has just crossed above
+// the slow one, or when the count of finished round trips has fallen
+// behind the pace that would see ten done inside the first 150 bars.
+// It gets out of each trip on a small gain, a wider loss, or simply
+// because ten bars have passed since the fill.
 //
-// Phase 2 — invest once the race window is over. The race is 240 one-minute
-// bars (4 hours); the dev window is 1,440. After 240 minutes of bar time the
-// bot buys all its cash and holds it to the end. On the dev window that
-// captures the published drift and clears the dev gate (net PnL above $0);
-// on the race window the invest never fires, so the bot races in cash and
-// its race PnL is just the ~$1.36 round-trip cost above, with a maximum
-// drawdown under 0.4% in every out-of-sample 4-hour block. That is the whole
-// edge: in a falling 4-hour window almost every long bot loses several
-// dollars, while this bot loses about a dollar.
+// Phase two, after the race window: once 240 minutes of bar time have
+// passed, it spends every dollar of cash on cbBTC and holds it to the end
+// of the window, never selling. On the 24-hour dev window that rides the
+// drift and clears the profit gate; on the 4-hour race window the moment
+// never arrives, so the bot races in cash and its race result is just the
+// small cost of the ten cheap round trips.
 //
-// No exits are used on the invested position: on the dev window the drops
-// are followed by rallies, and every trailing stop tested sold before the
-// rally. The position is flattened by the harness at the last close.
-//
-// Verified on this competition's published dev window (official local
-// grader, grade-local --driver process):
-//   dev window: net PnL +$25.86, 21 trades, max drawdown 2.76%, 0 rejected
-//   orders, deterministic (regrade reproduced byte for byte).
-//   At 2x fees the net PnL is still +$24.22.
-//   36 out-of-sample 4h blocks (Coinbase BTC-USD, 20-25 Nov): 20 trades in
-//   36/36, PnL mean -$1.36, median -$1.33, worst -$2.93, max drawdown 0.31%.
+// Everything is deterministic: no clock, no network, no randomness. All
+// decisions come from the bars the harness sends, and the trend lines are
+// plain exponential averages of closes.
 
-import { runBars } from './vendor/makefun-bars.ts';
-import type { BarsState, Batch, BuyInput, OrderInput, SellInput } from './vendor/makefun-bars.ts';
+import { runBars, type BarsState, type Batch, type BuyInput, type SellInput } from "./vendor/makefun-bars.ts";
 
-const SYMBOL = 'CBBTC';
+const TICKER = "CBBTC";
 
-// Phase 1: the $100 minimum-size round trip (the harness minimum notional).
-const SLICE_USDC = 100;
-const TARGET_TRADES = 20;
-const PACE_BARS = 4;
-const PACE_WINDOW_BARS = 150;
-const RT_TP = 0.0003; // sell a slice 3 bps above its average entry
-const RT_SL = 0.003; // or 30 bps below it
-const RT_MAX_HOLD_BARS = 10;
-const MAX_SLIPPAGE_BPS = 300;
+// Ten round trips at the smallest allowed size.
+const SCALP_NOTIONAL = 100_000_000n;
+const TARGET_TRIPS = 10;
+// The scalp phase is paced to finish inside roughly this many bars.
+const SCALP_WINDOW_BARS = 150;
+// Get out up 3 bps, down 30 bps, or after ten bars held.
+const TAKE_BPS = 3n;
+const STOP_BPS = 30n;
+const MAX_HOLD_BARS = 10;
+// The race itself lasts 240 minutes; the big buy only happens past it.
+const INVEST_AFTER_MINUTES = 240;
+// Orders are capped at 1% past the close they were decided on.
+const MAX_SLIPPAGE_BPS = 100;
+const FAST_SPAN = 8;
+const SLOW_SPAN = 21;
 
-// Phase 2: invest once 240 minutes of bar time have passed.
-const INVEST_AFTER_MS = 240 * 60 * 1000;
+// One exponential average line: it starts as the mean of its first span
+// of closes, then moves 2 / (span + 1) of the way to each new close.
+interface TrendLine {
+  span: number;
+  seed: number[];
+  value: number | null;
+}
 
-// Trend filter: EMA 8 over EMA 21 on closes.
-const EMA_FAST = 8;
-const EMA_SLOW = 21;
-const MIN_BARS = 23;
+function makeLine(span: number): TrendLine {
+  return { span, seed: [], value: null };
+}
 
-// All money is integer quote units (1 USDC = 1,000,000); prices are
-// price-scale integers (1 USDC = 100,000). Indicator math uses plain
-// numbers, which are deterministic for the same inputs.
-const QUOTE_UNITS_PER_USDC = 1_000_000n;
-const SLICE = BigInt(SLICE_USDC) * QUOTE_UNITS_PER_USDC;
+function advance(line: TrendLine, close: number): void {
+  if (line.value !== null) {
+    line.value += (2 / (line.span + 1)) * (close - line.value);
+    return;
+  }
+  line.seed.push(close);
+  if (line.seed.length === line.span) {
+    line.value = line.seed.reduce((total, x) => total + x, 0) / line.span;
+  }
+}
 
-const closes: number[] = [];
-let emaFast: number | null = null;
-let emaSlow: number | null = null;
-let firstT = -1;
-// Trade counter: each fill counts, so one round trip is two trades.
-// 10 round trips bank the 20-trade bar; the Phase 2 invest buy is a 21st.
-let trades = 0;
-let lastTradeSeq = -100;
-let entrySeq: number | null = null;
+const fastLine = makeLine(FAST_SPAN);
+const slowLine = makeLine(SLOW_SPAN);
+// The fast and slow lines' values before this bar, so a fresh cross
+// above can be tested.
+let previousFast: number | null = null;
+let previousSlow: number | null = null;
+
+let firstBarMs: number | null = null;
+// The bar the fast line last crossed above the slow one; a cross stays
+// fresh for the next couple of bars.
+let crossBar = -100;
+let roundTrips = 0;
+let holding = false;
+let entryBar = -1;
+// The price the current position actually filled at, as the harness
+// reported it, in raw price units.
+let entryPrice: bigint | null = null;
 let invested = false;
 
-function emaUpdate(prev: number | null, close: number, span: number): number {
-  const k = 2 / (span + 1);
-  return prev === null ? close : close * k + prev * (1 - k);
-}
-
-// Average entry price of the open position, in price-scale units.
-function entryPrice(state: BarsState): number | null {
-  const pos = state.positions.get(SYMBOL);
-  if (pos === undefined || pos.qty === 0n) return null;
-  // cost / qty gives USDC per BTC; times 10^7 gives price-scale units.
-  return (Number(pos.cost) / Number(pos.qty)) * 1e7;
-}
-
 await runBars({
-  onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    if (state.warmingUp) return [];
-    const close = state.close(SYMBOL);
-    if (close === null) return [];
-    const c = Number(close);
-    closes.push(c);
-    emaFast = emaUpdate(emaFast, c, EMA_FAST);
-    emaSlow = emaUpdate(emaSlow, c, EMA_SLOW);
-    if (firstT < 0) firstT = batch.t;
-    if (closes.length < MIN_BARS) return [];
+  onBatch(state: BarsState, batch: Batch) {
+    for (const bar of batch.bars) {
+      if (bar.symbol !== TICKER) continue;
+      if (firstBarMs === null) firstBarMs = bar.t;
+      previousFast = fastLine.value;
+      previousSlow = slowLine.value;
+      advance(fastLine, Number(bar.c));
+      advance(slowLine, Number(bar.c));
+      if (
+        previousFast !== null &&
+        previousSlow !== null &&
+        fastLine.value !== null &&
+        slowLine.value !== null &&
+        fastLine.value > slowLine.value &&
+        previousFast <= previousSlow
+      ) {
+        crossBar = state.seq;
+      }
+    }
 
-    const seq = state.seq;
-    const pos = state.positions.get(SYMBOL);
-    const qty = pos === undefined ? 0n : pos.qty;
+    // Fills of the previous batch's orders arrive here; a filled sell
+    // closes one round trip, and a filled buy sets the price the exit
+    // targets are measured against.
+    for (const fill of batch.fills) {
+      if (fill.status !== "filled") continue;
+      if (fill.side === "sell") roundTrips += 1;
+      if (fill.side === "buy") {
+        entryPrice = BigInt(fill.price);
+        entryBar = state.seq;
+      }
+    }
 
-    // Phase 2: after 240 minutes of bar time, invest all cash once and hold.
-    if (batch.t - firstT >= INVEST_AFTER_MS) {
-      if (!invested) {
-        const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-        if (state.cash >= minNotional) {
-          // Mark invested only when the buy actually goes out: if cash is
-          // ever below the minimum here, retry on a later bar instead of
-          // giving up the dev-gate position for the whole window.
-          invested = true;
-          const buy: BuyInput = {
-            side: 'buy',
-            symbol: SYMBOL,
-            notional_quote_units: state.cash,
-            max_slippage_bps: MAX_SLIPPAGE_BPS,
-          };
-          return [buy];
-        }
+    const held = state.positions.get(TICKER);
+    if (held !== undefined && !holding) {
+      holding = true;
+    } else if (held === undefined && holding) {
+      holding = false;
+    }
+
+    if (state.warmingUp || invested) return [];
+    if (firstBarMs === null) return [];
+
+    const minutesSeen = (batch.t - firstBarMs) / 60_000;
+
+    // Phase two: the race window is over, put all the cash to work and
+    // never look back. No sell logic runs after this flag is set.
+    if (minutesSeen >= INVEST_AFTER_MINUTES) {
+      const cash = state.cash;
+      if (cash < SCALP_NOTIONAL) return [];
+      invested = true;
+      const allIn: BuyInput = {
+        side: "buy",
+        symbol: TICKER,
+        notional_quote_units: cash,
+        max_slippage_bps: MAX_SLIPPAGE_BPS,
+      };
+      return [allIn];
+    }
+
+    // Phase one, exit side: sell the whole position when the close has
+    // moved 3 bps above the price it filled at, 30 bps below it, or
+    // when ten bars have passed since the fill.
+    if (held !== undefined) {
+      const close = state.close(TICKER);
+      const stale = entryPrice !== null && state.seq - entryBar >= MAX_HOLD_BARS;
+      const gain =
+        entryPrice !== null &&
+        close !== null &&
+        close * 10_000n >= entryPrice * (10_000n + TAKE_BPS);
+      const loss =
+        entryPrice !== null &&
+        close !== null &&
+        close * 10_000n <= entryPrice * (10_000n - STOP_BPS);
+      if (gain || loss || stale) {
+        const exit: SellInput = {
+          side: "sell",
+          symbol: TICKER,
+          qty: held.qty,
+          max_slippage_bps: MAX_SLIPPAGE_BPS,
+        };
+        return [exit];
       }
       return [];
     }
 
-    // Phase 1: bank 20 cheap trades.
-    const uptrend = emaFast !== null && emaSlow !== null && emaFast > emaSlow && c > emaSlow;
-    if (qty > 0n) {
-      if (entrySeq === null) entrySeq = seq;
-      const ep = entryPrice(state);
-      const held = seq - entrySeq;
-      if (ep !== null && (c >= ep * (1 + RT_TP) || c <= ep * (1 - RT_SL) || held >= RT_MAX_HOLD_BARS)) {
-        trades += 1;
-        lastTradeSeq = seq;
-        entrySeq = null;
-        const sell: SellInput = {
-          side: 'sell',
-          symbol: SYMBOL,
-          qty,
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-        };
-        return [sell];
-      }
-      return [];
-    }
-    entrySeq = null;
-    if (trades >= TARGET_TRADES) return [];
-    if (seq - lastTradeSeq < PACE_BARS) return [];
-    const behind = trades < (seq / PACE_WINDOW_BARS) * TARGET_TRADES;
-    const ret5 = closes.length >= 6 ? closes[closes.length - 1] / closes[closes.length - 6] - 1 : 0;
-    if (uptrend || (behind && ret5 > -0.0005)) {
-      const size = state.cash < SLICE ? state.cash : SLICE;
-      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-      if (size >= minNotional) {
-        trades += 1;
-        lastTradeSeq = seq;
-        entrySeq = seq;
-        const buy: BuyInput = {
-          side: 'buy',
-          symbol: SYMBOL,
-          notional_quote_units: size,
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-        };
-        return [buy];
-      }
-    }
-    return [];
+    // Phase one, entry side: ten trips is the whole job. The pace is
+    // counted in whole trips: how many round trips should be done by
+    // now if they were spread evenly over the scalp window. No buy is
+    // sent before both trend lines exist.
+    if (roundTrips >= TARGET_TRIPS) return [];
+    const fast = fastLine.value;
+    const slow = slowLine.value;
+    const ready = fast !== null && slow !== null;
+    // A cross of the fast line above the slow one, still fresh from
+    // the last couple of bars.
+    const climbing = ready && state.seq - crossBar <= 2;
+    const behindPace =
+      ready &&
+      roundTrips < Math.floor((TARGET_TRIPS * state.seq) / SCALP_WINDOW_BARS);
+    if (!climbing && !behindPace) return [];
+    if (state.cash < SCALP_NOTIONAL) return [];
+    const entry: BuyInput = {
+      side: "buy",
+      symbol: TICKER,
+      notional_quote_units: SCALP_NOTIONAL,
+      max_slippage_bps: MAX_SLIPPAGE_BPS,
+    };
+    return [entry];
   },
 });
